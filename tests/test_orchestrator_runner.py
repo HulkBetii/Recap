@@ -576,6 +576,56 @@ def test_run_subprocess_writes_timestamped_markers(tmp_path: Path) -> None:
     assert lines[-1].startswith("[") and "exit=0 after" in lines[-1]
 
 
+def test_parallel_stages_keep_every_line_of_the_shared_run_log(tmp_path: Path) -> None:
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    from orchestrator.runner import run_subprocess
+
+    # run.py runs shots beside ingest; on Windows two children appending through their own handles overwrote
+    # each other's output (17 of 200 ingest lines lost in this shape of run).
+    log_path = tmp_path / "run.log"
+    child = "import time\nfor i in range({n}):\n    print('{tag}', i, 'Đêm Thánh', flush=True)\n    time.sleep({pause})"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        shots = pool.submit(run_subprocess, [sys.executable, "-X", "utf8", "-c", child.format(n=20, tag="SHOTS", pause=0.01)], log_path)
+        ingest = pool.submit(run_subprocess, [sys.executable, "-X", "utf8", "-c", child.format(n=200, tag="INGEST", pause=0.002)], log_path)
+        shots.result()
+        ingest.result()
+
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert sorted(line for line in lines if line.startswith("SHOTS ")) == sorted(f"SHOTS {i} Đêm Thánh" for i in range(20))
+    assert sorted(line for line in lines if line.startswith("INGEST ")) == sorted(f"INGEST {i} Đêm Thánh" for i in range(200))
+    assert sum("] $ " in line for line in lines) == 2
+    assert sum("exit=0 after" in line for line in lines) == 2
+
+
+def test_stage_returns_when_its_process_exits_even_if_a_child_keeps_the_log_pipe(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    import os
+    import signal
+    import sys
+    import time
+
+    from orchestrator.runner import run_subprocess
+
+    # The stage starts a process that inherits stdout and outlives it; waiting for end of output would hang.
+    monkeypatch.setattr("orchestrator.runner.LOG_DRAIN_TIMEOUT_S", 0.5)
+    log_path = tmp_path / "run.log"
+    stage = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "print('grandchild', child.pid, flush=True)\n"
+    )
+    started = time.perf_counter()
+    run_subprocess([sys.executable, "-c", stage], log_path)
+    elapsed = time.perf_counter() - started
+
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    grandchild = next(int(line.split()[1]) for line in lines if line.startswith("grandchild "))
+    os.kill(grandchild, signal.SIGTERM)
+    assert elapsed < 30
+    assert lines[-1].startswith("[") and "exit=0 after" in lines[-1]
+
+
 def test_sync_restores_configured_review_status_without_usage_artifact(tmp_path: Path) -> None:
     from orchestrator.cost_policy import resolve_cost_policy
 

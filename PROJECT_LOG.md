@@ -1,5 +1,14 @@
 # PROJECT_LOG.md
 
+## 2026-11-10 - Parallel stages no longer overwrite each other in run.log
+
+- `run.py` runs `shots` (and `visual_index`) beside `ingest`/`review`/`tts`, and every stage appends to `run.log`. Each stage handed the child process its own append handle; on Windows append mode is a C-runtime feature that the child's inherited OS handle does not carry, so the children wrote over each other.
+- In both `Đêm Thánh` runs the `shots` command and output were missing from `run.log`. The error of the first run's failed `shots` stage (exit 1 after 5.7 s) was lost, so its cause remains unknown.
+- A reproduction with a 20-line and a 200-line child in parallel lost 17 of the 200 lines, the same on three runs.
+- `orchestrator.runner.run_subprocess` now reads the child's output through a pipe on a relay thread and writes each line, bytes unchanged, under one lock. The new test `test_parallel_stages_keep_every_line_of_the_shared_run_log` fails on the old code and passes on the new.
+- A stage still ends when its own process exits. The relay then gets at most `LOG_DRAIN_TIMEOUT_S` (5 s) to drain, so a process the stage leaves running with the pipe open cannot hang the pipeline. A first version that read the pipe to end-of-file would have waited for such a process; `test_stage_returns_when_its_process_exits_even_if_a_child_keeps_the_log_pipe` covers this.
+- `series_recap` already gives each parallel step its own log file, and the UI worker logs to its own launcher file, so neither changed.
+
 ## 2026-11-03 - Fixes from the e2e run on `Đêm Thánh: Đội Săn Quỷ`
 
 - E2E with `config.movie.production.yaml` on a new 91.7-minute film (BiliBili source, 27% of shot time hard-subbed, RoPhim ad overlays): all stages exit 0 in 31.5 min, 1,449.6 s recap. Four defects found and fixed.

@@ -6,13 +6,14 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from common.integrity import file_hash, media_identity_hash, stable_hash
 from common.llm_gateway import (
@@ -868,14 +869,46 @@ def utc_timestamp() -> str:
 def run_subprocess(command: list[str], log_path: Path) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
-    with log_path.open("a", encoding="utf-8") as log_file:
+    # Stages that run in parallel (shots, visual_index) share run.log. Each used to hand its own append handle to
+    # the child, but on Windows append mode lives in the C runtime, not in the OS handle the child inherits, so
+    # the children wrote over each other and a failed shots stage's error vanished under ingest's output. The
+    # parent now relays the child's output and writes every line under one lock; bytes pass through unchanged.
+    log_file = log_path.open("ab")
+    try:
         # Timestamped markers separate stages and resumed runs in the shared run.log the UI tails.
-        log_file.write(f"[{utc_timestamp()}] $ " + " ".join(command) + "\n")
+        write_log_line(log_file, f"[{utc_timestamp()}] $ {' '.join(command)}\n".encode("utf-8"))
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        relay = threading.Thread(target=relay_output, args=(process.stdout, log_file), daemon=True)
+        relay.start()
+        returncode = process.wait()
+        # The stage is done when its process exits, as before: a process it left running that still holds the pipe
+        # must not hold up the pipeline, so the relay only gets a moment to drain what is already written.
+        relay.join(timeout=LOG_DRAIN_TIMEOUT_S)
+        write_log_line(log_file, f"[{utc_timestamp()}] exit={returncode} after {time.perf_counter() - started:.1f}s\n".encode("utf-8"))
+    finally:
+        # Under the lock, so a relay still draining after the timeout never writes to a closed file.
+        with _LOG_LOCK:
+            log_file.close()
+    if returncode != 0:
+        raise OrchestratorError(f"stage command failed with exit code {returncode}: {' '.join(command)}")
+
+
+_LOG_LOCK = threading.Lock()
+LOG_DRAIN_TIMEOUT_S = 5.0
+
+
+def relay_output(stream: BinaryIO, log_file: BinaryIO) -> None:
+    with stream:
+        for line in iter(stream.readline, b""):
+            write_log_line(log_file, line)
+
+
+def write_log_line(log_file: BinaryIO, data: bytes) -> None:
+    with _LOG_LOCK:
+        if log_file.closed:
+            return
+        log_file.write(data)
         log_file.flush()
-        result = subprocess.run(command, stdout=log_file, stderr=subprocess.STDOUT, text=True, check=False)
-        log_file.write(f"[{utc_timestamp()}] exit={result.returncode} after {time.perf_counter() - started:.1f}s\n")
-    if result.returncode != 0:
-        raise OrchestratorError(f"stage command failed with exit code {result.returncode}: {' '.join(command)}")
 
 
 def run_stage(
